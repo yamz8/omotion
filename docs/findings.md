@@ -264,6 +264,138 @@ gone. The render in `renders/` is still there. Posters, contact sheets, and
 `storyboard.pdf` are written straight to the final path (`QImage::save`,
 `QPdfWriter`), so a crash leaves a truncated file.
 
+A relative `-o` is worse. The source walk skips a path that starts with
+`out.path() + "/"`. `QDir::path()` is the string that was passed, not an
+absolute path. `omotion deliver scene.qml -o out` from the film directory
+compares absolute paths with `"out/"`, which never matches. The next run
+walks the existing `out/` and copies it to `out/source/out/...`. The
+iterator reads directories as it goes, so a nest created during the copy
+can keep growing until the path or the disk gives out. Only a folder
+literally named `deliverables` is excluded by name.
+
+### A render written beside the scene reuses stale frames
+
+`inputsKey` is what tells the segment cache that an asset changed. It skips
+any file whose path starts with the output file's directory. The default
+`renders/<scene>-<format>.mp4` is fine. `omotion render scene.qml -o out.mp4`,
+or `-o .`, makes that directory the scene directory, so every asset is
+dropped from the key. `frameKey` hashes an image's URL, not its bytes.
+Replace `assets/logo.png` with new pixels at the same path and the beat
+segments are reused. The same skip happens when the MP4 is written in any
+ancestor of the scene folder (`-o ../out.mp4`).
+
+The scan also never leaves the scene directory. An image or font loaded from
+outside it, an absolute path or `../shared/logo.png`, changes pixels without
+changing the segment key.
+
+### The finished MP4 is deleted before the new file replaces it
+
+`rename()` on Linux already replaces the destination. The success path
+removes the existing film first, then renames the partial into place. A
+crash in that window leaves no `scene-16x9.mp4`. If the rename then fails,
+the new partial is deleted too, so both the previous film and the new one
+are gone.
+
+### A cue in the last half-frame is accepted, then dropped
+
+A cue is kept when `cue.at < duration`. The video and the cue WAV are only
+`lround(duration * fps) / fps` long. `duration: 1.01` at 30 fps is
+`lround(30.3)` frames, which is 1.00 s of picture and of cue audio. A cue at
+1.005 s passes `check` and is then ignored: its sample is past the end of
+the mix, and `put()` drops it. Any beat in that tail is also never a frame.
+The declared duration and the file disagree by up to half a frame whenever
+`duration * fps` rounds down.
+
+The sync message has the matching off-by-one in the words, not the
+threshold. The error fires when the drift is more than one frame, and the
+text uses `qRound` of that value. A drift of 1.4 frames is reported as
+"1 frames", which the format guide says is allowed.
+
+### NaN trim, delay, and cue times pass validation
+
+`duration` rejects NaN, because `!(m_duration > 0)` is true for it. Trim and
+cues do not. Every comparison with NaN is false, and `toDouble` on a QML
+`0/0` still reports that the conversion worked. `audioTrim: 0/0` is stored,
+`check` stays quiet, and the filter becomes `atrim=start=nan`, which ffmpeg
+rejects, so the whole render fails. A cue `{ at: 0/0, name: "x" }` is
+accepted the same way. `Measure::sync` then calls `lround` on NaN, which
+does not reject the cue. It pairs it with whatever index that call returns.
+
+### Parallel beat encode can hang on a full stderr pipe
+
+Each child is started with stderr in a pipe. The parent only reads stdout
+while the child runs, and reads stderr after the process has already exited.
+A scene that warns on every frame writes that to the child's stderr. Past
+the pipe buffer, the child blocks in the write, stops printing progress, and
+never exits. The parent waits 20 ms at a time forever. The sequential encode
+does not have this split.
+
+### `Math.random` in a comment is a hard error
+
+The clock scan is a regular expression over each source line. It does not
+strip comments or strings. `// do not use Math.random()` is an error.
+`omotion review` sends the film back on any error, before a person sees it.
+A `Motion.spring(...)` broken across lines is the opposite miss: the spring
+check is also per line, so that call is invisible, and a comment that
+contains the call is warned about.
+
+### A font is "in the guide" if its name is a substring of the whole file
+
+`guideNamesFont` squeezes spaces and case out of the entire style guide,
+then searches for the family. `"Sans"` matches "Adwaita Sans". `"Inter"`
+matches "internal". `"Mono"` matches "Liberation Mono" or "monochrome".
+Those faces are never reported as unnamed, which is the check
+`Measure::style` exists to do.
+
+### Text size and safe area are judged at one frame of the hold
+
+The header says every text is checked at every frame for size, hold, safe
+area, and collisions. Hold time and collisions use the full frame list.
+Size and safe area use the middle frame of the longest fully shown run. A
+caption that is 20 px while it is being read and 64 px at the midpoint is
+not flagged. A caption that sits in the TikTok button band for the first
+half of its hold, and is inside the safe area at the midpoint, is not
+flagged either. `check` calls the film clean on both.
+
+Reading time uses `QString::size()`, which counts UTF-16 code units. A
+caption of 13 emoji is 26 units, so it is required to hold for about a
+second instead of half a second.
+
+### Asset check does not resolve symlinks, and a half-written clip is kept
+
+`collectSources` keeps `absoluteFilePath()`, which cleans `..` but does not
+resolve symlinks. The gate is a string prefix of `assets/`.
+`assets/logo.png` as a symlink to a file outside the studio still starts
+with `assets/` and is not an error. `canonicalFilePath()` would be.
+
+`Clips::decode` writes a `done` marker as soon as ffmpeg exits 0, before it
+counts the JPEGs. An empty result is then cached forever, and a later call
+does not retry. There is no lock. Two processes that both see no `done`
+(preview and export, or two renders) run ffmpeg into the same `%06d.jpg`
+set. The first to finish publishes `done` while the other is still writing,
+and `frame()` serves mixed or truncated JPEGs. The render cache keys off
+that URL.
+
+### A scene warning from a subdirectory never reaches the window
+
+The comment says a scene's runtime errors show in the window. The filter
+requires the warning file's directory to equal the scene file's directory.
+`components/Card.qml` imported by `scene.qml` fails that test. The warning
+is printed to stderr only. `absolutePath()` also does not canonicalize, so
+a symlinked scene path and a real warning path disagree and the window
+stays blank.
+
+### "Average shot length" is the median, and the sentence contradicts itself
+
+`shotLength` is documented as the average seconds between scene changes.
+With three or more cuts the code stores the median of the gaps, excluding
+the first and last shots. The guide line then says "a scene change every
+X s on average, N changes in D s". Cuts at 1, 2, 3, and 10 s in a 12 s film
+have a median gap of 1.0 and are reported as a change every 1.0 s on
+average, with 4 changes in 12 s. Those two numbers cannot both be true.
+Fewer than three cuts uses `duration / (cuts + 1)` instead, so the same
+field changes meaning.
+
 ### Loudness is one pass
 
 Export runs `loudnorm=I=-14:TP=-1.5:LRA=11` without a measured first pass.
@@ -327,6 +459,9 @@ The directing loop is wrong in four places that a person hits without trying:
 4. An evidence path in `notes.md` is opened even when it leaves the studio.
 5. Cancel kills the render process and not ffmpeg, and then deletes partials
    for whichever scene is open, not the one that was rendering.
+6. A successful render deletes the previous MP4 before the new file is in
+   place, and `deliver -o out` can copy the handoff into itself. A render
+   written beside the scene also reuses stale frames after an asset changes.
 
 The desktop gaps (light theme, accent ink, the hyprctl poll, overlay
 mirroring, players created at launch) are the next cut. They make the window
