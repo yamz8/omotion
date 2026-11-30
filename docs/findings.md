@@ -45,10 +45,14 @@ not show them.
 
 ### Pinning a note can erase the agent's reply
 
-`Studio::addNote` reads `notes.md`, appends, and writes the whole file back.
-There is no lock and no re-read. If the agent ticks a note between the read
-and the write, that tick is gone. That is the overlap the studio is built
-for: the person pins a note while the agent is answering the previous one.
+`Studio::addNote` reads `notes.md`, picks the next id from a second read, and
+writes the first snapshot back plus the new entry. `QSaveFile` makes that
+write atomic. It is not a merge. If the agent ticks a note or adds a
+`fixed:` line between the read and `commit()`, that update is replaced by
+the stale copy. If the agent's write lands between the two reads, the new
+note can reuse the agent's id, and the evidence render then overwrites
+`reviews/notes/<id>.png`. That is the overlap the studio is built for: the
+person pins a note while the agent is answering the previous one.
 
 ### "missing" in any cell marks the asset missing
 
@@ -69,6 +73,45 @@ path is opened as given. `QDir::filePath` leaves `..` in place, and
 An evidence line of `../../.ssh/id_rsa`, or any absolute path, is a real
 click in the notes panel. The same path is used as the thumbnail URL. The
 click target should be required to stay under the studio root.
+
+The asset manifest has the same hole on the gate, not on the click. The file
+token pattern is `^[\w.\-/*?]+(\.\w+|/)$`, which accepts `../../outside.png`.
+`listedAssetsNotFound` then calls `assets.filePath(listed)`, so a file that
+exists outside `assets/` counts as present and gate 1 will not say it is
+missing. Loading that path from the scene is still rejected, because
+`assetManifest` requires the resolved file to start with `assets/`. The gate
+evidence is what lies.
+
+### Cancel does not stop ffmpeg, and cleanup follows the scene that is open now
+
+`cancelExport()` only `kill()`s the `omotion render` process. That is
+`SIGKILL` to that pid, not to its children. The beat helpers die with the
+parent, because `_segment` sets `PR_SET_PDEATHSIG`. The ffmpeg they spawn,
+and the join ffmpeg in `Scene::render`, do not. After Cancel the window says
+the export stopped, while loudnorm can keep running and write
+`renders/.<scene>-<format>.part.mp4` again after `removePartials()` has
+deleted that name. Segment files `renders/.cache/<n>-<key>.part.mp4` are
+never removed.
+
+Cleanup also uses the live scene path, not the path that was passed to the
+renderer. `O` and `N` stay enabled during an export, and `load()` replaces
+`m_path`. Cancel, or a failed export, then deletes partials for the newly
+opened scene and leaves the export that was actually running.
+
+### The assets and evidence panels miss the files the film uses
+
+Assets are listed with `QDir::Files` in `assets/` only, not in subfolders.
+The launch film keeps its screenshot at `assets/screens/studio.png`. That
+thumbnail never appears. A launch film's asset panel shows the fonts at the
+top of `assets/` and not the screen the film is about.
+
+Evidence is the same: only top-level files in `reviews/` and `renders/`.
+`omotion review` writes the contact sheets and posters into `reviews/NNN/`
+and the write-up to `reviews/NNN.md`. The markdown shows up. The frames it
+points at do not. The watcher is a fixed list (`reviews`, `reviews/notes`,
+`renders`, and the studio files). A directory watch does not see a write
+inside a child it is not watching, so a new `reviews/001/` is not followed
+after it is created.
 
 ### Closing the window skips the export warning
 
@@ -106,10 +149,19 @@ on the GUI thread:
   each JPEG on the GUI thread during playback, so a clip stutters even after
   the decode.
 
-Both are `Q_INVOKABLE`s used as bindings. Nothing notifies the waveform
-binding when the file changes, so a replaced track keeps the old shape until
-trim, delay, or duration changes. The decoded samples are also kept for the
-life of the process.
+Both are `Q_INVOKABLE`s used as bindings. Those bindings re-run only when a
+QML argument changes. Replacing `assets/track.wav` (new modification time,
+same path) does not change `audio`, trim, delay, or duration, so the player
+keeps the old file and the timeline keeps the old peaks. The C++ cache key
+includes the modification time, but it is never consulted again. The studio
+watcher reloads the asset list. It does not notify the player.
+
+`m_tracks` is only inserted into, and `load()` does not clear it. The key
+includes the modification time, so each save of the track adds another full
+8 kHz decode and the previous one stays for the life of the process. Cue
+WAVs in the temporary folder are removed on exit. These samples are not.
+Decoded clip frames land in `renders/.cache/clips/` and are never removed
+either.
 
 A failed decode is cached as an empty list under the file's modification
 time, and the error string is thrown away. If ffmpeg is missing, the
@@ -232,6 +284,12 @@ behaviors. The README only says "Show or hide the studio panels." Escape
 closes help and the contact sheet, and is in neither the README nor the
 overlay.
 
+The overlay itself does not scroll. Its card height is the minimum of the
+window minus 48 and the list's own height, and the card does not clip. The
+window's minimum height is 520, which is shorter than the 16-row list, so
+the bottom shortcuts draw off the window. At the size Omarchy gives a tiled
+window, `?` hides `Q`.
+
 ## Language
 
 ### A language picked before its directory exists is never seen
@@ -261,9 +319,14 @@ thread today, so that race is latent.
 The directing loop is wrong in four places that a person hits without trying:
 
 1. Cue audio dies on save while playing, and is not started again.
-2. A gate click opens one file, and for gates 1 and 2 the wrong one.
+2. A gate click opens one file, and for gates 1 and 2 the wrong one. The
+   asset and evidence panels also hide everything under a subfolder, which
+   is where the screenshots and the review frames are.
 3. Waveform and `Clip` block the GUI thread, and a failure is silent.
+   Replacing the track does not update the player.
 4. An evidence path in `notes.md` is opened even when it leaves the studio.
+5. Cancel kills the render process and not ffmpeg, and then deletes partials
+   for whichever scene is open, not the one that was rendering.
 
 The desktop gaps (light theme, accent ink, the hyprctl poll, overlay
 mirroring, players created at launch) are the next cut. They make the window
